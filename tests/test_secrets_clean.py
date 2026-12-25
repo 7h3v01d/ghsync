@@ -77,14 +77,10 @@ class TestSecretScan(Base):
         self.assertEqual(f, [])
 
     def test_ghsync_own_source_is_clean(self):
-        tree = {}
-        for d, _, fs in os.walk(SRC):
-            if any(part in (".ghsync", "__pycache__", ".git") for part in d.split(os.sep)):
-                continue
-            for name in fs:
-                full = os.path.join(d, name)
-                with open(full, "rb") as fh:
-                    tree[os.path.relpath(full, SRC).replace(os.sep, "/")] = blob_sha(fh.read())
+        # Exactly what ghsync would push from its own folder: its built-in rules and ignore
+        # files apply, so a developer's .venv/ (pip's cacert.pem) or caches never count.
+        tree, _excluded = ghsync.scan_local(SRC)
+        self.assertIn("ghsync.py", tree)
         self.assertEqual(ghsync.find_secrets(SRC, tree), [])
 
 

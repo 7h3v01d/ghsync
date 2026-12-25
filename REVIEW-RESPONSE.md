@@ -518,3 +518,17 @@ Folders pruned by the built-in rules (`node_modules/`, `.venv/`, …) are never 
 On 0.6.0, 8 of 10 fail or error. The two that pass are the built-in-folder guard and Save anyway, which 0.6.0 also did, but without asking. Full suite here **249 tests, OK (skipped=7)**, twice. Expected on Windows **`Ran 249 tests ... OK (skipped=9)`**. Smoke test unchanged, 20/20 against the fake.
 
 Engine diff since 0.6.0: `PreviewIncomplete`, `_all_local_paths()` failing closed, the `truncated` key removed from `preview_ignore_edit()`, and the version.
+
+---
+
+# 0.6.2: test-only correction (found in the 0.6.1 Windows run)
+
+**Windows run of 0.6.1:** 248 of 249 passed, with 9 skipped as expected. One failure: `test_ghsync_own_source_is_clean` flagged `.venv/Lib/site-packages/pip/_vendor/certifi/cacert.pem`.
+
+**Cause: a test bug, not a product defect.** The test built its file list with its own `os.walk`, skipping only `.ghsync`, `__pycache__` and `.git`. It ignored ghsync's built-in rules and the project's ignore files, so a project-local virtual environment in the source folder was scanned. ghsync itself never uploads `.venv/`, because it's a built-in ignore.
+
+**Fix:** the test now scans exactly what ghsync would push, `scan_local(SRC)`, and asserts that `ghsync.py` is in that set. Checks:
+- reproduced here with a `.venv/.../cacert.pem` in the source folder: it fails before the fix and passes after;
+- a token planted in an ordinary source file is still caught.
+
+**Unchanged:** the engine and GUI code differ from 0.6.1 only in the version strings. Native GUI checks on Windows (`manual_gui_check.py`) all passed on 0.6.1: GHS-019 with a real NTFS-denied folder, and GHS-020 closing the editor in 12 ms. Full suite here 249 tests, OK (skipped=7). Expected on Windows **`Ran 249 tests ... OK (skipped=9)`**.
