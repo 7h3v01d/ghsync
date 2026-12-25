@@ -65,6 +65,10 @@ class FakeGitHub:
         self.stale = None              # (sha, n): the next n ref reads return sha (replication lag)
         self.compare_errors = 0        # the next n compare calls fail (-1 = always)
         self.calls = []
+        # .gitignore templates (0.6); templates_down = True simulates GitHub being unreachable
+        self.templates = {"Python": "__pycache__/\n*.py[cod]\nbuild/\n", "Node": "node_modules/\n",
+                          "C++": "*.o\n*.obj\n"}
+        self.templates_down = False
         self._mod = None
         self._n = 0
         self.commit_files({})
@@ -123,7 +127,15 @@ class FakeGitHub:
     def install(self, mod):
         self._mod = mod
         mod.api = self.api
+        if hasattr(mod, "_get_once"):
+            mod._get_once = self.get_once
+            getattr(mod, "_TEMPLATE_CACHE", {}).clear()
         return self
+
+    def get_once(self, path, timeout=8):
+        if self.templates_down:
+            raise self._err(0, "fake: network unreachable")
+        return self.api("GET", path)
 
     # ---- API surface
     def _err(self, code, msg):
@@ -198,6 +210,14 @@ class FakeGitHub:
             return {"object": {"sha": new}}
         if method == "GET" and path == f"/repos/{self.owner}/{self.repo}":
             return {"default_branch": self.branch}
+        if method == "GET" and path == "/gitignore/templates":
+            return sorted(self.templates)
+        if method == "GET" and path.startswith("/gitignore/templates/"):
+            from urllib.parse import unquote
+            name = unquote(path.rsplit("/", 1)[1])
+            if name not in self.templates:
+                raise self._err(404, "Not Found")
+            return {"name": name, "source": self.templates[name]}
         if method == "GET" and path == "/user":
             return {"login": self.owner}
         raise self._err(404, f"fake: unhandled {method} {path}")

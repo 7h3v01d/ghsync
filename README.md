@@ -12,7 +12,8 @@ Uploading through github.com stops at 100 files per upload, and checking whether
 
 - **Protect local (on by default).** Your folder is the single source of truth: nothing in it is ever replaced or deleted, and SYNC makes GitHub mirror it. See [Protect local](#protect-local).
 - **Secrets check before every push (0.5).** Files that look like credentials, or contain tokens or private keys, stop the push until you decide. See [Secrets check](#secrets-check).
-- **Clean up GitHub (0.5).** One click removes files your ignore rules exclude but that are still sitting on GitHub (old `*.egg-info`, databases, caches), keeping your local copies.
+- **Create and edit `.gitignore` in the app (0.6).** Start one from GitHub's templates (built-in ones when offline), edit any ignore file, and see what the change would start or stop syncing before it's saved. See [Editing ignore files](#editing-ignore-files).
+- **Clean up GitHub (0.5). One click removes files your ignore rules exclude but that are still sitting on GitHub (old `*.egg-info`, databases, caches), keeping your local copies.
 - **No git required.** Pure Python standard library (3.8+) for the CLI. Only the GUI needs PyQt6.
 - **No 100-file limit.** Files are uploaded through the GitHub REST API (Git Data endpoints).
 - **Knows who changed what.** A three-way comparison (last synced state, your folder, GitHub) separates "changed here", "changed on GitHub" and "changed on both".
@@ -186,6 +187,8 @@ The left panel lists every project folder you manage. Click one to open it in th
 - **Conflicts:** select the conflicting files and choose **KEEP LOCAL** (overwrite GitHub) or **KEEP GITHUB** (overwrite your copy). Each asks for confirmation.
 - **Deletions** always ask first. The window also refreshes when you click back into it.
 - **Secrets and clean-up:** possible secrets show as **⚠** in red and must be approved before pushing. **CLEAN UP** removes ignored files that are still on GitHub; the status bar tells you when there are any.
+- **Right-click a project** in the list for **Open project folder** (Explorer) or **Open on GitHub** (the repo and branch in your browser). It doesn't change which project is open.
+- **Ignore rules:** **CREATE / EDIT .GITIGNORE** on the FOLDER row (see [Editing ignore files](#editing-ignore-files)).
 - **Logs stay with their job.** Each background job's output goes only to its own log, even when other work runs at the same time.
 
 ### Tray mode
@@ -249,11 +252,28 @@ ghsync honours **all** of these ignore files in the project root, each read on i
 | `.gitignore` | git, and any tool that follows it |
 | `.packagerignore` | Project Packager (e.g. `docs/internal/` review notes that shouldn't ship) |
 
-A path matched by **any** of them is not synced, in either direction. ghsync only reads these files; it never writes to them or combines them, so each tool keeps its own. If one of them exists but can't be read (not valid UTF-8, a link, permission denied), the sync stops instead of going ahead without those exclusions. A UTF-8 BOM and Windows line endings are fine. `status` shows which files are in effect.
+A path matched by **any** of them is not synced, in either direction. ghsync reads each one separately and never combines them, so each tool keeps its own. It writes one only when you save it from the window's editor (below). If one of them exists but can't be read (not valid UTF-8, a link, permission denied), the sync stops instead of going ahead without those exclusions. A UTF-8 BOM and Windows line endings are fine. `status` shows which files are in effect.
 
 The matching is a **subset** of `.gitignore` syntax: `name`, `*.ext`, `dir/`, `/anchored` and `path/with/slash` globs. Negation / force-include (`!pattern`) lines are skipped: ghsync never un-ignores, because that could upload something another tool was told to keep out (`\!name` still means a literal `!name`). `**` is treated as an ordinary `*`, and only the ignore files in the project root are read, not ones in subfolders. If you rely on fuller `.gitignore` behaviour, write a `.ghignore` that spells out what you mean.
 
-Ignore rules apply to both sides. Ignoring a file that was already synced does **not** delete it from GitHub; it just stops being synced. Delete it on GitHub yourself if you want it gone.
+Ignore rules apply to both sides. Ignoring a file that was already synced does **not** delete it from GitHub; it just stops being synced. Use **CLEAN UP** (or `ghsync clean`) if you want it gone from GitHub.
+
+### Editing ignore files
+
+The button at the end of the FOLDER row reads **CREATE .GITIGNORE** when the project has none and **EDIT .GITIGNORE** when it does. It opens an editor for the project's `.gitignore`. If `.ghignore` or `.packagerignore` exist, the FILE dropdown lets you edit those instead.
+
+- **Templates:** pick one from GitHub's own `.gitignore` template list (Python, Node, Go, Unity, …) and press **USE TEMPLATE**. **ADD OS AND EDITOR FILES** appends `Thumbs.db`, `desktop.ini`, `.vscode/`, `.idea/` and similar. If the editor already has text, you choose whether to add the template to the end or replace everything. If GitHub can't be reached within a few seconds, you get ghsync's built-in Python, Node and Generic templates instead.
+- **Before saving, you see what changes:**
+  - files that would **start syncing** (ignored now, uploaded on the next PUSH or SYNC, with the secrets check still applying);
+  - files **only on GitHub** that would come back into view (SYNC removes them from GitHub under Protect local, or downloads them without it);
+  - files that would **stop syncing** (your copies are kept, and copies on GitHub stay until you use CLEAN UP).
+  Saving itself syncs nothing: the change list refreshes and you confirm as usual.
+  If part of the folder can't be read (a locked or permission-denied subfolder, for example), ghsync won't show a partial list as if it were complete. It names the places it couldn't check, and saving then takes a deliberate **Save anyway** (the default is Cancel).
+- **Saving is careful:**
+  - The write is atomic, under the project lock, and never goes through a link.
+  - The file keeps its BOM and line endings.
+  - If the file changed on disk after you opened it (in another editor, say), nothing is saved and you're told to reopen it.
+- The `.gitignore` itself is an ordinary project file, so it syncs to GitHub like any other.
 
 ## Limitations and rough edges
 
@@ -270,7 +290,7 @@ Ignore rules apply to both sides. Ignoring a file that was already synced does *
 
 ## Status
 
-0.5.1: a file that can't be read during the secrets check now blocks the push instead of counting as clean (GHS-017); a CLEAN UP confirmation is bound to each file's content on GitHub, not only its name (GHS-018). 0.5.0: **secrets check before every push** and **CLEAN UP** for ignored files still on GitHub (above). 0.4.3: tool caches (`.pytest_cache/`, `*.egg-info/`, mypy, ruff, tox, nox, hypothesis, notebook checkpoints) are skipped by default. 0.4.2: the no-nesting rule is enforced by the engine as well, for every entry point (GHS-016). 0.4.1: the one-folder-per-branch rule is enforced by the engine, so the CLI obeys it too (GHS-014); a folder that fails registration can't be opened (GHS-015); the project list is validated on load. The engine's only change since 0.3.4 is that added check. 0.4.0: **multi-project GUI** (above). 0.3.4: fixes a GUI bug where a confirmed SYNC could be silently dropped when closing the confirmation dialog started a refresh. 0.3.3: with Protect local on, PUSH sends your version of conflicts too (before, it left them untouched). 0.3.2: the stale-branch guard fails closed when GitHub can't confirm the branch relationship (GHS-011). 0.3.1: guards against GitHub briefly reporting an older branch head, which could otherwise roll a two-way sync back to old content. 0.3.0: **Protect local**, on by default (above), plus backups of every local file a pull replaces or deletes. 0.2.2: `.gitignore` and `.packagerignore` are always honoured alongside `.ghignore`. 0.2.1, "Safe Sync". 0.2 fixed the filesystem-safety, concurrency and recovery findings from an independent review (GHS-001 to GHS-008); 0.2.1 fixes the one defect found in the follow-up review (GHS-009: temp cleanup could delete user files ending in `.ghsync-tmp`). No new features.
+0.6.1: the ignore-edit preview never presents a partial list as complete; an unreadable folder makes it say so and ask first (GHS-019). Closing the editor never waits for the template lookup (GHS-020). 0.6.0: **create and edit ignore files** in the window, starting from GitHub's `.gitignore` templates, with a preview of what the change starts or stops syncing; **right-click a project** to open its folder or its GitHub page. 0.5.1: a file that can't be read during the secrets check now blocks the push instead of counting as clean (GHS-017); a CLEAN UP confirmation is bound to each file's content on GitHub, not only its name (GHS-018). 0.5.0: **secrets check before every push** and **CLEAN UP** for ignored files still on GitHub (above). 0.4.3: tool caches (`.pytest_cache/`, `*.egg-info/`, mypy, ruff, tox, nox, hypothesis, notebook checkpoints) are skipped by default. 0.4.2: the no-nesting rule is enforced by the engine as well, for every entry point (GHS-016). 0.4.1: the one-folder-per-branch rule is enforced by the engine, so the CLI obeys it too (GHS-014); a folder that fails registration can't be opened (GHS-015); the project list is validated on load. The engine's only change since 0.3.4 is that added check. 0.4.0: **multi-project GUI** (above). 0.3.4: fixes a GUI bug where a confirmed SYNC could be silently dropped when closing the confirmation dialog started a refresh. 0.3.3: with Protect local on, PUSH sends your version of conflicts too (before, it left them untouched). 0.3.2: the stale-branch guard fails closed when GitHub can't confirm the branch relationship (GHS-011). 0.3.1: guards against GitHub briefly reporting an older branch head, which could otherwise roll a two-way sync back to old content. 0.3.0: **Protect local**, on by default (above), plus backups of every local file a pull replaces or deletes. 0.2.2: `.gitignore` and `.packagerignore` are always honoured alongside `.ghignore`. 0.2.1, "Safe Sync". 0.2 fixed the filesystem-safety, concurrency and recovery findings from an independent review (GHS-001 to GHS-008); 0.2.1 fixes the one defect found in the follow-up review (GHS-009: temp cleanup could delete user files ending in `.ghsync-tmp`). No new features.
 
 The regression suite in `tests/` runs against an in-memory GitHub, over real HTTP for the CLI, and drives the real GUI offscreen. Every fix and feature has a test that fails on the build before it and passes on the current one. On Windows the suite also creates real NTFS junctions (`mklink /J`, no admin rights needed) and uses the real `msvcrt` lock.
 

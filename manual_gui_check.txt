@@ -1,0 +1,7 @@
+ghsync 0.6.1 native GUI check, platform windows, 2026-12-26 09:01
+[PASS] GHS-019 real unreadable folder (engine): PreviewIncomplete names: private
+[PASS] GHS-019 real unreadable folder (window): warning shown=yes, names private/=True, default=Cancel=True, .gitignore unchanged=True
+[PASS] GHS-020 close during slow template lookup: lookup was running=True, editor closed in 12 ms
+[PASS] GHS-020 close during slow template lookup (cleanup): background lookup finished and released; its late result didn't touch the closed editor
+
+ALL CHECKS PASSED

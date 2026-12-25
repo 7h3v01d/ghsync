@@ -72,7 +72,7 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-__version__ = "0.5.1"
+__version__ = "0.6.1"
 
 API = os.environ.get("GHSYNC_API", "https://api.github.com")
 STATE_DIR = ".ghsync"
@@ -152,6 +152,18 @@ class SecretsFound(GhsyncError):
             + "\nNothing was pushed. Remove them (or add the files to .gitignore) and try again. "
               "To push them anyway this once: --allow-secrets on the command line, or confirm "
               "in the window.")
+
+
+class PreviewIncomplete(GhsyncError):
+    """Part of the folder couldn't be listed, so an ignore-edit preview would be incomplete
+    (GHS-019). `problems` is a list of (path, reason)."""
+
+    def __init__(self, problems):
+        self.problems = problems
+        shown = "\n".join(f"  {p or '.'}  ({why})" for p, why in problems[:10])
+        more = f"\n  ... and {len(problems) - 10} more" if len(problems) > 10 else ""
+        super().__init__("part of this folder couldn't be checked, so the list of files this change "
+                         f"would start syncing may be incomplete:\n{shown}{more}")
 
 
 class SecretsUnchecked(SecretsFound):
@@ -549,7 +561,8 @@ def blob_sha_file(path, size=None):
 
 
 # Every one of these that exists in the project root is honoured; a path matched by any
-# of them is not synced. Each file is read on its own and none is ever written by ghsync.
+# of them is not synced. Each file is read on its own. ghsync writes one only when the user
+# saves it from the editor (save_ignore_file), never on its own.
 IGNORE_FILES = (".ghignore", ".gitignore", ".packagerignore")
 
 
@@ -572,6 +585,11 @@ def _read_ignore_file(root, name):
         raise GhsyncError(f"{name} exists but can't be read ({e}). Nothing was synced, because "
                           f"the files it excludes could otherwise be uploaded. Fix or remove {name} "
                           "and try again.") from None
+    return ignore_patterns(text)
+
+
+def ignore_patterns(text):
+    """Patterns from the text of one ignore file (comments, blanks and '!' lines dropped)."""
     pats = []
     for line in text.splitlines():
         line = line.strip()
@@ -593,6 +611,364 @@ def load_ignore(root):
     for name in IGNORE_FILES:
         pats.extend(_read_ignore_file(root, name))
     return pats
+
+
+# ------------------------------------------------- ignore-file editor (0.6)
+IGNORE_EDIT_MAX = 1024 * 1024
+_PREVIEW_MAX_ENTRIES = 200_000
+
+
+def read_ignore_text(root, name):
+    """(text, sha) of an ignore file for editing; (None, None) if it doesn't exist.
+
+    text has its BOM removed and newlines normalised to '\n'. sha is the blob SHA of the
+    exact bytes on disk: pass it back to save_ignore_file so an edit made elsewhere in the
+    meantime is never overwritten.
+    """
+    if name not in IGNORE_FILES:
+        raise UnsafePath(f"{name} is not an ignore file ghsync edits")
+    path = os.path.join(root, name)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return None, None
+    if _is_link_like(st) or not stat.S_ISREG(st.st_mode):
+        raise UnsafePath(f"{name} is a link or not a regular file; ghsync won't edit it")
+    if st.st_size > IGNORE_EDIT_MAX:
+        raise GhsyncError(f"{name} is larger than 1 MB; edit it in a text editor")
+    f, _ = _open_regular(path)
+    with f:
+        raw = f.read()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise GhsyncError(f"{name} isn't valid UTF-8, so ghsync can't edit it safely "
+                          "(it can't use it for syncing either). Re-save it as UTF-8.") from None
+    return text.replace("\r\n", "\n").replace("\r", "\n"), blob_sha_bytes(raw)
+
+
+def save_ignore_file(root, name, text, expect):
+    """Write an ignore file the user edited. Returns the new blob SHA.
+
+    expect: the sha read_ignore_text returned (None = the file must not exist yet). If the
+    file changed on disk since then, nothing is written. The write is atomic, never goes
+    through a link, keeps the file's BOM and line endings, and runs under the project
+    lock so it can't land in the middle of a sync.
+    """
+    if name not in IGNORE_FILES:
+        raise UnsafePath(f"{name} is not an ignore file ghsync edits")
+    if not isinstance(text, str):
+        raise GhsyncError("ignore file text must be a string")
+    with ProjectLock(root):
+        path = os.path.join(root, name)
+        raw = None
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if _is_link_like(st) or not stat.S_ISREG(st.st_mode):
+                raise UnsafePath(f"{name} is a link or not a regular file; nothing was saved")
+            f, _ = _open_regular(path)
+            with f:
+                raw = f.read()
+        current = blob_sha_bytes(raw) if raw is not None else None
+        if current != expect:
+            what = "was created" if expect is None else ("was deleted" if current is None else "changed")
+            raise LocalChanged(f"{name} {what} on disk after you opened it, so your edit was not "
+                               "saved (that would overwrite the other change). Reopen it and try again.")
+        bom = raw is not None and raw.startswith(b"\xef\xbb\xbf")
+        nl = "\r\n" if raw is not None and b"\r\n" in raw else "\n"
+        body = text.replace("\r\n", "\n").replace("\r", "\n")
+        if body and not body.endswith("\n"):
+            body += "\n"
+        try:
+            data = (b"\xef\xbb\xbf" if bom else b"") + body.replace("\n", nl).encode("utf-8")
+        except UnicodeEncodeError as e:
+            raise GhsyncError(f"{name}: the text contains a character that can't be saved ({e})") from None
+        if len(data) > IGNORE_EDIT_MAX:
+            raise GhsyncError(f"{name} would be larger than 1 MB; nothing was saved")
+        tmp = os.path.join(root, f".ghsync-edit-{secrets.token_hex(6)}{TMP_SUFFIX}")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_BINARY | _O_NOFOLLOW, 0o644)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            _replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            raise
+        return blob_sha_bytes(data)
+
+
+def _all_local_paths(root):
+    """Every regular file in the project, pruned only by the built-in rules (which no ignore
+    file can undo) and never following links. For previewing an ignore-file edit.
+
+    Fails closed (GHS-019): a folder or entry that can't be read, or a folder too large to
+    list, raises PreviewIncomplete instead of quietly leaving files out of the preview.
+    """
+    out, stack, seen, problems = [], [""], 0, []
+    while stack:
+        rel_dir = stack.pop()
+        try:
+            with os.scandir(local_path(root, rel_dir) if rel_dir else root) as it:
+                names = [e.name for e in it]
+        except OSError as e:
+            problems.append((rel_dir, f"folder can't be read: {e.strerror or e}"))
+            continue
+        for name in names:
+            seen += 1
+            if seen > _PREVIEW_MAX_ENTRIES:
+                raise PreviewIncomplete(problems + [
+                    ("", f"more than {_PREVIEW_MAX_ENTRIES:,} entries; too large to list completely")])
+            rel = join_rel(rel_dir, name)
+            try:
+                st = os.lstat(local_path(root, rel))
+            except OSError as e:
+                problems.append((rel, f"can't be read: {e.strerror or e}"))
+                continue
+            is_dir = stat.S_ISDIR(st.st_mode)
+            if (ignored(rel, is_dir, DEFAULT_IGNORE) or _is_link_like(st) or check_repo_path(rel)
+                    or _RUN_TEMP_RE.match(name)):
+                continue
+            if is_dir:
+                stack.append(rel)
+            elif stat.S_ISREG(st.st_mode):
+                out.append(rel)
+    if problems:
+        raise PreviewIncomplete(problems)
+    return out
+
+
+def preview_ignore_edit(root, name, new_text, remote_files=(), local_files=None):
+    """What saving new_text as `name` would change, without writing anything.
+
+    Returns lists of paths:
+      stop:   synced today, ignored after the edit (held: copies on GitHub stay put)
+      start:  local files ignored today that would be synced (uploaded) after it
+      github: files only on GitHub, ignored today, that a sync would act on after it
+    Raises PreviewIncomplete if any part of the folder couldn't be listed: a preview that
+    silently left files out would look like "nothing changes" (GHS-019).
+    """
+    if name not in IGNORE_FILES:
+        raise UnsafePath(f"{name} is not an ignore file ghsync edits")
+    old = list(DEFAULT_IGNORE)
+    new = list(DEFAULT_IGNORE)
+    for n in IGNORE_FILES:
+        pats = _read_ignore_file(root, n)
+        old.extend(pats)
+        new.extend(ignore_patterns(new_text) if n == name else pats)
+    if local_files is None:
+        local_files = _all_local_paths(root)
+    local = set(local_files)
+    remote = set(remote_files) - {p for p in remote_files if check_repo_path(p)}
+    stop, start, github = [], [], []
+    for p in sorted(local | remote):
+        was, now = ignored(p, False, old), ignored(p, False, new)
+        if was == now:
+            continue
+        if now:
+            stop.append(p)
+        elif p in local:
+            start.append(p)
+        else:
+            github.append(p)
+    return {"stop": stop, "start": start, "github": github}
+
+
+# ------------------------------------------------- .gitignore templates (0.6)
+# Used when GitHub's template list can't be reached. Written for ghsync (Apache-2.0);
+# GitHub's own templates come from its API and are CC0.
+_BUILTIN_TEMPLATES = {
+    "Python": """# Byte-compiled / optimised files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+*.pyd
+
+# Packaging and build output
+build/
+dist/
+*.egg-info/
+*.egg
+.eggs/
+wheels/
+pip-wheel-metadata/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Tests, coverage and type checkers
+.pytest_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.hypothesis/
+.mypy_cache/
+.ruff_cache/
+.pyre/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+*.log
+""",
+    "Node": """# Dependencies
+node_modules/
+jspm_packages/
+
+# Build output
+dist/
+build/
+out/
+.next/
+.nuxt/
+.cache/
+.parcel-cache/
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Coverage and tests
+coverage/
+.nyc_output/
+
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+""",
+    "Generic": """# Build output
+build/
+dist/
+out/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+*.swp
+
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+""",
+}
+GITIGNORE_EXTRAS = """# Operating system files
+.DS_Store
+Thumbs.db
+ehthumbs.db
+desktop.ini
+$RECYCLE.BIN/
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.sublime-workspace
+*.code-workspace
+*~
+"""
+
+
+def _token_or_none():
+    tok = os.environ.get("GITHUB_TOKEN")
+    if tok:
+        return tok.strip()
+    try:
+        with open(TOKEN_FILE, encoding="utf-8") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def _get_once(path, timeout=8):
+    """One quick GET, no retries (unlike api()). For optional lookups such as templates,
+    where waiting half a minute offline would be worse than falling back."""
+    req = urllib.request.Request(API + path, method="GET")
+    tok = _token_or_none()
+    if tok:
+        req.add_header("Authorization", "Bearer " + tok)
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("X-GitHub-Api-Version", "2022-11-28")
+    req.add_header("User-Agent", "ghsync/" + __version__)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        raise ApiError(e.code, e.read().decode(errors="replace")) from None
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise ApiError(0, str(e)) from None
+
+
+_TEMPLATE_CACHE = {}
+
+
+def gitignore_templates():
+    """(names, source): GitHub's .gitignore template names, or the built-in ones if GitHub
+    can't be reached. source is "github" or "built-in"."""
+    if "names" in _TEMPLATE_CACHE:
+        return _TEMPLATE_CACHE["names"], "github"
+    try:
+        names = _get_once("/gitignore/templates")
+        if not (isinstance(names, list) and names and all(isinstance(n, str) for n in names)):
+            raise ApiError(0, "unexpected template list")
+    except ApiError:
+        return sorted(_BUILTIN_TEMPLATES), "built-in"
+    _TEMPLATE_CACHE["names"] = sorted(names, key=str.casefold)
+    return _TEMPLATE_CACHE["names"], "github"
+
+
+def gitignore_template(name, source="github"):
+    """Text of one template. Falls back to the built-in one of the same name if GitHub
+    can't be reached; raises GhsyncError if there's no such template either way."""
+    if source == "github":
+        key = ("tpl", name)
+        if key in _TEMPLATE_CACHE:
+            return _TEMPLATE_CACHE[key]
+        try:
+            res = _get_once("/gitignore/templates/" + urllib.parse.quote(name, safe=""))
+            text = res.get("source") if isinstance(res, dict) else None
+            if isinstance(text, str):
+                _TEMPLATE_CACHE[key] = text
+                return text
+        except ApiError:
+            pass
+    if name in _BUILTIN_TEMPLATES:
+        return _BUILTIN_TEMPLATES[name]
+    raise GhsyncError(f"the {name} template couldn't be fetched from GitHub. Check your connection, "
+                      "or pick one of the built-in templates (Python, Node, Generic).")
+
+
+def compose_gitignore(name, template_text, extras=True, source="github"):
+    """The text a new .gitignore starts with: a short header, the template, and (optionally)
+    common operating-system and editor files."""
+    origin = f"GitHub's {name} template" if source == "github" else f"ghsync's built-in {name} template"
+    text = f"# Created by ghsync from {origin}. Edit freely.\n\n" + template_text.strip("\n") + "\n"
+    if extras:
+        text += "\n" + GITIGNORE_EXTRAS
+    return text
 
 
 def ignored(rel, is_dir, pats):

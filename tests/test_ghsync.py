@@ -41,6 +41,7 @@ class Base(unittest.TestCase):
         os.makedirs(self.root)
         os.makedirs(self.outside)
         self._api = ghsync.api
+        self._get_once = getattr(ghsync, "_get_once", None)
         self.gh = FakeGitHub().install(ghsync)
         # The two-way tests run with Protect local off; TestProtectLocal covers the default.
         ghsync.write_json(os.path.join(self.root, ".ghsync", "config.json"),
@@ -48,6 +49,8 @@ class Base(unittest.TestCase):
 
     def tearDown(self):
         ghsync.api = self._api
+        if self._get_once is not None:
+            ghsync._get_once = self._get_once
         if self._home is None:
             os.environ.pop("GHSYNC_HOME", None)
         else:

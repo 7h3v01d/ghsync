@@ -14,17 +14,18 @@ import os
 import sys
 import threading
 import time
+import urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ghsync  # noqa: E402
 import ghsync_projects as gp  # noqa: E402
 
-APP_VERSION = "0.5.1"      # GUI and engine share the version from 0.4.1
+APP_VERSION = "0.6.1"      # GUI and engine share the version from 0.4.1
 
-from PyQt6.QtCore import QEvent, QPointF, QSettings, Qt, QThread, QTimer, pyqtSignal  # noqa: E402
-from PyQt6.QtGui import (QColor, QFont, QIcon, QKeySequence, QPainter, QPixmap,  # noqa: E402
+from PyQt6.QtCore import QEvent, QPointF, QSettings, Qt, QThread, QTimer, QUrl, pyqtSignal  # noqa: E402
+from PyQt6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPixmap,  # noqa: E402
                          QPolygonF, QShortcut, QTextCharFormat, QTextCursor)
-from PyQt6.QtWidgets import (QApplication, QCheckBox, QFileDialog, QFrame,  # noqa: E402
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,  # noqa: E402
                              QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                              QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
                              QProgressBar, QPushButton, QSplitter,
@@ -48,6 +49,11 @@ QLineEdit { background: %(PANEL)s; border: 1px solid %(LINE)s; padding: 7px 10px
             selection-background-color: %(AMBER)s; selection-color: #000; font-family: %(MONO)s; }
 QLineEdit:focus { border-color: %(AMBER)s; }
 QLineEdit:read-only { color: %(MUTED)s; }
+QComboBox { background: %(PANEL)s; border: 1px solid %(LINE)s; padding: 5px 10px; min-height: 18px; }
+QComboBox:focus, QComboBox:on { border-color: %(AMBER)s; }
+QComboBox:disabled { color: %(DIM)s; }
+QComboBox QAbstractItemView { background: %(PANEL)s; border: 1px solid %(LINE)s;
+    selection-background-color: %(PANEL2)s; selection-color: %(AMBER)s; outline: 0; }
 
 QPushButton { background: %(PANEL2)s; border: 1px solid %(LINE)s; padding: 8px 16px;
               font-weight: 600; font-size: 11px; letter-spacing: 1px; }
@@ -364,6 +370,276 @@ def make_icon(state):
 
 
 # -------------------------------------------------------------- main window
+_LIVE_LOADERS = set()        # template lookups still running after their editor closed (GHS-020)
+
+
+class TemplateLoader(QThread):
+    done = pyqtSignal(object)
+
+    def run(self):
+        try:
+            self.done.emit(ghsync.gitignore_templates())
+        except Exception:                 # noqa: BLE001 - never let a lookup break the editor
+            self.done.emit((sorted(ghsync._BUILTIN_TEMPLATES), "built-in"))
+
+
+class IgnoreEditor(QDialog):
+    """Create or edit a project's ignore file. Shows what the edit changes before saving."""
+
+    def __init__(self, parent, root, remote_files=(), protect=True, name=".gitignore"):
+        super().__init__(parent)
+        self.root, self.remote_files, self.protect = root, list(remote_files), protect
+        self.saved = None                 # name of the file written, once saved
+        self.loaded_text = ""
+        self.expect = None
+        self.source = None
+        self.setWindowTitle("Ignore rules")
+        self.resize(760, 620)
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+
+        top = QHBoxLayout()
+        top.addWidget(caption("FILE"))
+        self.file_box = QComboBox()
+        names = [".gitignore"] + [n for n in (".ghignore", ".packagerignore")
+                                  if os.path.lexists(os.path.join(root, n))]
+        self.file_box.addItems(names)
+        top.addWidget(self.file_box)
+        self.file_state = QLabel("")
+        self.file_state.setStyleSheet(f"color:{MUTED};")
+        top.addWidget(self.file_state, 1)
+        lay.addLayout(top)
+
+        trow = QHBoxLayout()
+        trow.addWidget(caption("TEMPLATE"))
+        self.tpl_box = QComboBox()
+        self.tpl_box.setMinimumWidth(200)
+        self.tpl_box.addItem("loading…")
+        self.tpl_box.setEnabled(False)
+        trow.addWidget(self.tpl_box)
+        self.extras = QCheckBox("ADD OS AND EDITOR FILES")
+        self.extras.setChecked(True)
+        self.extras.setToolTip("Also ignore .DS_Store, Thumbs.db, desktop.ini, .vscode/, .idea/ and similar")
+        self.extras.setStyleSheet("font-size:10px;font-weight:700;letter-spacing:2px;")
+        trow.addWidget(self.extras)
+        self.b_tpl = button("USE TEMPLATE", tip="Fill the editor from the selected template")
+        self.b_tpl.setEnabled(False)
+        self.b_tpl.clicked.connect(self.use_template)
+        trow.addWidget(self.b_tpl)
+        self.tpl_src = QLabel("")
+        self.tpl_src.setStyleSheet(f"color:{MUTED};")
+        trow.addWidget(self.tpl_src, 1)
+        lay.addLayout(trow)
+
+        self.edit = QPlainTextEdit()
+        self.edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.edit.setStyleSheet(f"font-family:{MONO};font-size:12px;")
+        lay.addWidget(self.edit, 1)
+        hint = QLabel("One pattern per line, # for comments. Patterns ending in / match folders. "
+                      "Lines starting with ! are skipped: ghsync never un-ignores. Built-in rules "
+                      "(.git/, .ghsync/, caches, .env, venvs) always apply.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color:{MUTED};font-size:11px;")
+        lay.addWidget(hint)
+
+        brow = QHBoxLayout()
+        brow.addStretch(1)
+        self.b_cancel = button("CANCEL")
+        self.b_save = button("SAVE", "primary")
+        self.b_cancel.clicked.connect(self.reject)
+        self.b_save.clicked.connect(self.save)
+        brow.addWidget(self.b_cancel)
+        brow.addWidget(self.b_save)
+        lay.addLayout(brow)
+
+        if name in names:
+            self.file_box.setCurrentText(name)
+        self.load_file(self.file_box.currentText())
+        self.file_box.currentTextChanged.connect(self._switch_file)
+        self.loader = TemplateLoader(self)
+        self.loader.done.connect(self._templates_ready)
+        self.loader.start()
+
+    # ---- loading
+    def name(self):
+        return self.file_box.currentText()
+
+    def _switch_file(self, name):
+        if self.dirty() and QMessageBox.question(
+                self, "Ignore rules", "Discard your changes to the other file?") != QMessageBox.StandardButton.Yes:
+            self.file_box.blockSignals(True)
+            self.file_box.setCurrentText(self._current)
+            self.file_box.blockSignals(False)
+            return
+        self.load_file(name)
+
+    def load_file(self, name):
+        self._current = name
+        try:
+            text, sha = ghsync.read_ignore_text(self.root, name)
+        except ghsync.GhsyncError as e:
+            self.edit.setPlainText("")
+            self.edit.setReadOnly(True)
+            self.b_save.setEnabled(False)
+            self.file_state.setText(f"can't edit: {e}")
+            self.loaded_text, self.expect = "", None
+            return
+        self.edit.setReadOnly(False)
+        self.b_save.setEnabled(True)
+        self.expect = sha
+        self.loaded_text = text or ""
+        self.edit.setPlainText(self.loaded_text)
+        if text is None:
+            self.file_state.setText("doesn't exist yet: pick a template or type rules, then SAVE")
+        else:
+            rules = len(ghsync.ignore_patterns(text))
+            self.file_state.setText(f"{rules} rule{'s' if rules != 1 else ''}")
+
+    def _templates_ready(self, res):
+        names, self.source = res
+        self.tpl_box.clear()
+        self.tpl_box.addItems(names)
+        for pick in ("Python", "Node", "Generic"):
+            if pick in names:
+                self.tpl_box.setCurrentText(pick)
+                break
+        self.tpl_box.setEnabled(True)
+        self.b_tpl.setEnabled(True)
+        self.tpl_src.setText("from GitHub" if self.source == "github"
+                             else "built-in (GitHub couldn't be reached)")
+
+    def use_template(self):
+        name = self.tpl_box.currentText()
+        try:
+            body = ghsync.gitignore_template(name, self.source)
+        except ghsync.GhsyncError as e:
+            QMessageBox.warning(self, "Template", str(e))
+            return
+        src = self.source if (self.source == "github" or name not in ghsync._BUILTIN_TEMPLATES) else "built-in"
+        current = self.edit.toPlainText()
+        if not current.strip():
+            self.edit.setPlainText(ghsync.compose_gitignore(name, body, self.extras.isChecked(), src))
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Use template")
+        box.setText(f"The editor already has rules. Add the {name} template to the end, or replace "
+                    "everything with it?")
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+                               | QMessageBox.StandardButton.Cancel)
+        box.button(QMessageBox.StandardButton.Yes).setText("Add to end")
+        box.button(QMessageBox.StandardButton.No).setText("Replace")
+        box.setDefaultButton(QMessageBox.StandardButton.Yes)
+        ans = box.exec()
+        if ans == QMessageBox.StandardButton.Cancel:
+            return
+        extra = ghsync.GITIGNORE_EXTRAS if self.extras.isChecked() else ""
+        if ans == QMessageBox.StandardButton.Yes:
+            self.edit.setPlainText(current.rstrip("\n") + f"\n\n# --- {name} template ---\n"
+                                   + body.strip("\n") + "\n" + ("\n" + extra if extra else ""))
+        else:
+            self.edit.setPlainText(ghsync.compose_gitignore(name, body, self.extras.isChecked(), src))
+
+    # ---- saving
+    def dirty(self):
+        return self.edit.toPlainText() != self.loaded_text
+
+    def _summary(self, pv):
+        def lst(paths):
+            shown = "\n".join(f"    {p}" for p in paths[:8])
+            return shown + (f"\n    ... and {len(paths) - 8} more" if len(paths) > 8 else "")
+        parts = []
+        if pv["start"]:
+            parts.append(f"WILL BE SYNCED ({len(pv['start'])}): ignored now, uploaded on the next "
+                         f"PUSH or SYNC (the secrets check still applies):\n{lst(pv['start'])}")
+        if pv["github"]:
+            act = ("SYNC will remove them from GitHub, because Protect local mirrors this folder"
+                   if self.protect else "SYNC will download them into this folder")
+            parts.append(f"ON GITHUB ONLY ({len(pv['github'])}): ignored now, not after this. "
+                         f"{act}:\n{lst(pv['github'])}")
+        if pv["stop"]:
+            parts.append(f"WILL STOP SYNCING ({len(pv['stop'])}): your copies are kept; any copies "
+                         f"on GitHub stay until you use CLEAN UP:\n{lst(pv['stop'])}")
+        return "\n\n".join(parts)
+
+    def save(self):
+        name, text = self.name(), self.edit.toPlainText()
+        if self.expect is None and not text.strip():
+            QMessageBox.information(self, "Ignore rules", f"{name} is empty, so nothing was saved.")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        incomplete = None
+        try:
+            pv = ghsync.preview_ignore_edit(self.root, name, text, self.remote_files)
+        except ghsync.PreviewIncomplete as e:
+            pv, err, incomplete = None, str(e), e
+        except ghsync.GhsyncError as e:
+            pv, err = None, str(e)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if incomplete is not None:
+            # GHS-019: never present a partial preview as complete. Saving is still the user's
+            # call (it uploads nothing by itself), but it takes a deliberate choice.
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle(f"Save {name}")
+            box.setText(f"Can't show what this change does: {err}\n\nFiles in those places could "
+                        "start syncing after you save, without being listed here. Fix access to them "
+                        "and try again, or save anyway and check the change list carefully before "
+                        "your next PUSH or SYNC.")
+            box.setStandardButtons(QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel)
+            box.button(QMessageBox.StandardButton.Save).setText("Save anyway")
+            box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+            if box.exec() != QMessageBox.StandardButton.Save:
+                return
+            self._write(name, text)
+            return
+        if pv is None:
+            QMessageBox.warning(self, "Ignore rules", f"Can't check this change:\n\n{err}")
+            return
+        summary = self._summary(pv)
+        if summary:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle(f"Save {name}")
+            box.setText(f"Saving {name} changes what gets synced:\n\n{summary}\n\nNothing is synced "
+                        "until you press PUSH or SYNC, and you'll see the full list first.")
+            box.setStandardButtons(QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel)
+            box.setDefaultButton(QMessageBox.StandardButton.Save)
+            if box.exec() != QMessageBox.StandardButton.Save:
+                return
+        self._write(name, text)
+
+    def _write(self, name, text):
+        try:
+            ghsync.save_ignore_file(self.root, name, text, self.expect)
+        except ghsync.GhsyncError as e:
+            QMessageBox.warning(self, "Ignore rules", f"{name} was not saved:\n\n{e}")
+            return
+        self.saved = name
+        self.loaded_text = text
+        self.accept()
+
+    def reject(self):
+        if self.dirty() and self.saved is None:
+            if QMessageBox.question(self, "Ignore rules", "Discard your changes?") != QMessageBox.StandardButton.Yes:
+                return
+        super().reject()
+
+    def done(self, r):
+        # GHS-020: never wait for the template lookup on the GUI thread. A lookup still
+        # running is detached from this dialog and kept alive until it finishes.
+        if self.loader.isRunning():
+            loader = self.loader
+            with contextlib.suppress(TypeError, RuntimeError):
+                loader.done.disconnect(self._templates_ready)
+            loader.setParent(None)
+            _LIVE_LOADERS.add(loader)
+            # wait() here returns at once: 'finished' is the thread's last act
+            loader.finished.connect(lambda: (loader.wait(), _LIVE_LOADERS.discard(loader)))
+        super().done(r)
+
+
 class Main(QMainWindow):
     LOCAL_POLL_MS = 5000      # how often the folder is checked for edits
     REMOTE_EVERY = 12         # check GitHub every N local polls (12 x 5 s = once a minute)
@@ -458,6 +734,11 @@ class Main(QMainWindow):
         self.folder_edit.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         frow.addWidget(caption("FOLDER"))
         frow.addWidget(self.folder_edit, 1)
+        self.b_ignore = button("EDIT .GITIGNORE", tip="Create or edit this project's ignore rules")
+        self.b_ignore.setMinimumWidth(self.b_ignore.sizeHint().width() + 2 * len("CREATE .GITIGNORE") + 30)
+        self.b_ignore.clicked.connect(self.edit_ignore)
+        self.b_ignore.setEnabled(False)
+        frow.addWidget(self.b_ignore)
         right.addLayout(frow)
 
         self.stack = QStackedWidget()
@@ -527,6 +808,8 @@ class Main(QMainWindow):
         hh.setHighlightSections(False)
         hh.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         t.cellClicked.connect(self._project_clicked)
+        t.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        t.customContextMenuRequested.connect(self._project_menu)
         lay.addWidget(t, 1)
         row = QHBoxLayout()
         row.setSpacing(6)
@@ -760,6 +1043,7 @@ class Main(QMainWindow):
         for w in self.action_widgets:
             w.setEnabled(not busy)
         self.b_add.setEnabled(not busy)
+        self._update_ignore_button()
         self._render_projects()
         if busy:
             self.set_status(text, AMBER)
@@ -952,6 +1236,72 @@ class Main(QMainWindow):
             return None
         return self.proj_table.item(min(rows), 0).data(Qt.ItemDataRole.UserRole)
 
+    def _project_menu(self, pos):
+        item = self.proj_table.itemAt(pos)
+        if item is None:
+            return
+        root = self.proj_table.item(item.row(), 0).data(Qt.ItemDataRole.UserRole)
+        menu = self.project_menu(root)
+        menu.exec(self.proj_table.viewport().mapToGlobal(pos))
+
+    def project_menu(self, root):
+        """Right-click menu for a project row (doesn't change which project is open)."""
+        menu = QMenu(self)
+        a = menu.addAction("Open project folder")
+        a.setEnabled(os.path.isdir(root))
+        a.triggered.connect(lambda: self.open_project_folder(root))
+        url = self.github_url(root)
+        b = menu.addAction("Open on GitHub")
+        b.setEnabled(url is not None)
+        b.triggered.connect(lambda: QDesktopServices.openUrl(QUrl(url)))
+        return menu
+
+    def open_project_folder(self, root):
+        if not os.path.isdir(root):
+            self.set_status("That folder no longer exists", RED)
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(root)):
+            self.set_status("Couldn't open the folder", RED)
+
+    @staticmethod
+    def github_url(root):
+        cfg = ghsync.read_json(os.path.join(root, ghsync.STATE_DIR, "config.json"), None)
+        try:
+            ghsync.validate_cfg(cfg)
+        except ghsync.GhsyncError:
+            return None
+        q = urllib.parse.quote
+        return (f"https://github.com/{q(cfg['owner'], safe='')}/{q(cfg['repo'], safe='')}"
+                f"/tree/{q(cfg['branch'], safe='/')}")
+
+    # ---- ignore rules
+    def _update_ignore_button(self):
+        if not self.root:
+            self.b_ignore.setText("EDIT .GITIGNORE")
+            self.b_ignore.setEnabled(False)
+            return
+        exists = os.path.lexists(os.path.join(self.root, ".gitignore"))
+        self.b_ignore.setText("EDIT .GITIGNORE" if exists else "CREATE .GITIGNORE")
+        self.b_ignore.setEnabled(not self.busy)
+
+    def edit_ignore(self):
+        if not self.root or self.busy:
+            return
+        remote = []
+        if self.plan and same_root(self.plan.get("root", ""), self.root):
+            remote = list(self.plan["remote"]["files"])
+        protect = ghsync.protect_enabled(self.cfg) if self.cfg else True
+        dlg = IgnoreEditor(self, self.root, remote, protect)
+        self._confirming = True
+        try:
+            dlg.exec()
+        finally:
+            self._confirming = False
+        if dlg.saved:
+            self.log_write(f"\n[ignore] Saved {dlg.saved}. Refreshing the change list.\n", "mark")
+            self._update_ignore_button()
+            self.refresh()
+
     def _project_clicked(self, row, _col):
         root = self.proj_table.item(row, 0).data(Qt.ItemDataRole.UserRole)
         self.select_project_root(root)
@@ -1063,6 +1413,7 @@ class Main(QMainWindow):
         self.set_pill("", MUTED)
         self.token_card.setVisible(not self.has_token())
         self.setup_row.setVisible(False)
+        self._update_ignore_button()
         self.c_title.setText("NO PROJECT OPEN")
         self.c_sub.setText("Use ADD (left) to add a project folder to the list.")
         self.stack.setCurrentIndex(0)
@@ -1080,6 +1431,7 @@ class Main(QMainWindow):
             return
         self.settings.setValue("folder", root)
         self.folder_edit.setText(root)
+        self._update_ignore_button()
         self.plan = None
         self.last_local, self.local_dirty, self.last_sig, self.tick_n = None, False, None, 0
         self.table.setRowCount(0)
@@ -1122,6 +1474,7 @@ class Main(QMainWindow):
             return                       # a scan of a project that is no longer open
         keep = {p for _, p in self.selected_rows()}      # keep the user's selection across refreshes
         self.plan = plan
+        self._update_ignore_button()
         self.last_local = dict(plan["local"])
         cfg = plan["cfg"]
         self.show_protect(cfg)
@@ -1532,6 +1885,8 @@ class Main(QMainWindow):
         self._quitting = True
         if self.tray:
             self.tray.hide()
+        for loader in list(_LIVE_LOADERS):      # at most one short lookup; only on exit
+            loader.wait(10000)
         QApplication.quit()
 
     def show_protect(self, cfg):
