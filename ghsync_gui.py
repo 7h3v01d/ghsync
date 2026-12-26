@@ -11,6 +11,7 @@ import argparse
 import contextlib
 import io
 import os
+import re
 import sys
 import threading
 import time
@@ -20,7 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ghsync  # noqa: E402
 import ghsync_projects as gp  # noqa: E402
 
-APP_VERSION = "0.6.2"      # GUI and engine share the version from 0.4.1
+APP_VERSION = "0.8.0"      # GUI and engine share the version from 0.4.1
 
 from PyQt6.QtCore import QEvent, QPointF, QSettings, Qt, QThread, QTimer, QUrl, pyqtSignal  # noqa: E402
 from PyQt6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPixmap,  # noqa: E402
@@ -96,6 +97,10 @@ QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 
 QSplitter::handle { background: %(BG)s; }
 QSplitter::handle:vertical { height: 6px; }
+QSplitter::handle:horizontal { width: 8px; }
+QSplitter::handle:horizontal:hover { background: %(LINE)s; }
+QPushButton[seg="true"] { color: %(MUTED)s; }
+QPushButton[seg="true"]:checked { color: %(AMBER)s; border: 1px solid %(AMBER)s; }
 
 QProgressBar { background: %(PANEL)s; border: none; max-height: 3px; min-height: 3px; }
 QProgressBar::chunk { background: %(AMBER)s; }
@@ -319,7 +324,9 @@ class StatusWorker(QThread):
     def run(self):
         with thread_output(_Discard(), _Discard()):
             for i, (pid, root) in enumerate(self.items):
-                self.status.emit(pid, gp.project_status(root))
+                st = gp.project_status(root)
+                st["root"] = root              # GHS-022: which folder this result describes
+                self.status.emit(pid, st)
                 if i < len(self.items) - 1:
                     time.sleep(0.2)            # gentle on GitHub's rate limit
 
@@ -370,6 +377,15 @@ def make_icon(state):
 
 
 # -------------------------------------------------------------- main window
+SIDEBAR_MIN, SIDEBAR_DEFAULT, SIDEBAR_MAX = 220, 300, 760
+
+
+def natural_key(text):
+    """Sort key: case-insensitive, with digit runs compared as numbers (proj2 < proj10)."""
+    return [(0, int(part), "") if part.isdigit() else (1, 0, part)
+            for part in re.split(r"(\d+)", text.casefold()) if part]
+
+
 _LIVE_LOADERS = set()        # template lookups still running after their editor closed (GHS-020)
 
 
@@ -718,13 +734,23 @@ class Main(QMainWindow):
         head.addWidget(self.pill)
         body.addLayout(head)
 
-        split_h = QHBoxLayout()
-        split_h.setSpacing(16)
-        body.addLayout(split_h, 1)
-        split_h.addWidget(self._sidebar())
-        right = QVBoxLayout()
+        # sidebar | main panel, with a draggable divider (0.8); the width is remembered
+        self.side_split = QSplitter(Qt.Orientation.Horizontal)
+        self.side_split.setChildrenCollapsible(False)
+        self.side_split.setHandleWidth(8)
+        body.addWidget(self.side_split, 1)
+        self.side_split.addWidget(self._sidebar())
+        main_w = QWidget()
+        right = QVBoxLayout(main_w)
+        right.setContentsMargins(8, 0, 0, 0)
         right.setSpacing(12)
-        split_h.addLayout(right, 1)
+        self.side_split.addWidget(main_w)
+        self.side_split.setStretchFactor(0, 0)
+        self.side_split.setStretchFactor(1, 1)
+        self._sidebar_applied = False
+        self._apply_sidebar_width()            # provisional; exact once the window has its size
+        self.side_split.splitterMoved.connect(
+            lambda *_: self.settings.setValue("sidebar_width", self.side_split.sizes()[0]))
 
         # folder bar
         frow = QHBoxLayout()
@@ -789,11 +815,39 @@ class Main(QMainWindow):
 
     def _sidebar(self):
         box = QWidget()
-        box.setFixedWidth(300)
+        box.setMinimumWidth(SIDEBAR_MIN)
+        box.setMaximumWidth(SIDEBAR_MAX)
         lay = QVBoxLayout(box)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(8)
-        lay.addWidget(caption("PROJECTS"))
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        top.addWidget(caption("PROJECTS"))
+        self.proj_count = QLabel("")
+        self.proj_count.setStyleSheet(f"color:{DIM};font-size:10px;font-weight:700;letter-spacing:1px;")
+        top.addWidget(self.proj_count)
+        top.addStretch(1)
+        self.sort_added = button("ADDED", tip="List projects in the order you added them (newest at the bottom)")
+        self.sort_name = button("A–Z", tip="List projects alphabetically")
+        for b in (self.sort_added, self.sort_name):
+            b.setCheckable(True)
+            b.setProperty("seg", True)
+            b.setStyleSheet("padding:3px 8px;font-size:9px;")
+            top.addWidget(b)
+        self.project_sort = "name" if self.settings.value("project_sort", "added") == "name" else "added"
+        self.sort_added.setChecked(self.project_sort == "added")
+        self.sort_name.setChecked(self.project_sort == "name")
+        self.sort_added.clicked.connect(lambda: self.set_project_sort("added"))
+        self.sort_name.clicked.connect(lambda: self.set_project_sort("name"))
+        lay.addLayout(top)
+        self.proj_filter = QLineEdit()
+        self.proj_filter.setPlaceholderText("Filter projects…  (Ctrl+F)")
+        self.proj_filter.setClearButtonEnabled(True)
+        self.proj_filter.setToolTip("Show only projects whose name or folder contains this text")
+        self.proj_filter.textChanged.connect(lambda _t: self._render_projects())
+        lay.addWidget(self.proj_filter)
+        QShortcut(QKeySequence.StandardKey.Find, self,
+                  activated=lambda: (self.proj_filter.setFocus(), self.proj_filter.selectAll()))
         t = self.proj_table = QTableWidget(0, 2)
         t.setHorizontalHeaderLabels(["PROJECT", "STATUS"])
         t.verticalHeader().setVisible(False)
@@ -1178,6 +1232,10 @@ class Main(QMainWindow):
         return None                      # nothing registered: empty state, use ADD
 
     def reload_projects(self):
+        try:
+            gp.record_destinations()     # GHS-021: keep each project's repo on record
+        except gp.RegistryError:
+            pass                         # a damaged list is reported by _safe_registry below
         entries = self._safe_registry()
         if entries is not None:
             self.projects = entries
@@ -1189,6 +1247,9 @@ class Main(QMainWindow):
                    "unlinked": ("NOT LINKED", MUTED), "error": ("ERROR", RED)}
 
     def _status_label(self, entry, clash_ids):
+        if not os.path.isdir(entry["root"]):
+            return ("FOLDER MISSING", RED, f"{entry['root']} doesn't exist. Moved it? Right-click → "
+                    "Change location… to point ghsync at its new place.")
         if entry["id"] in clash_ids:
             return "CLASH", RED, "Another project in the list syncs to the same repo and branch."
         st = self.statuses.get(entry["id"])
@@ -1208,12 +1269,15 @@ class Main(QMainWindow):
     def _render_projects(self):
         t = self.proj_table
         clash_ids = gp.clashes(self.projects)
+        shown = self.visible_projects()
+        n = len(self.projects)
+        self.proj_count.setText(f"{len(shown)} OF {n}" if len(shown) != n else str(n))
         t.blockSignals(True)
-        t.setRowCount(len(self.projects))
+        t.setRowCount(len(shown))
         current = None
-        for r, e in enumerate(self.projects):
+        for r, e in enumerate(shown):
             name = QTableWidgetItem(e["name"])
-            name.setToolTip(e["root"])
+            name.setToolTip(f"{e['name']}\n{e['root']}")
             name.setData(Qt.ItemDataRole.UserRole, e["root"])
             text, color, tip = self._status_label(e, clash_ids)
             stat = QTableWidgetItem(text)
@@ -1229,6 +1293,26 @@ class Main(QMainWindow):
             t.clearSelection()
         t.blockSignals(False)
         self.b_remove.setEnabled(current is not None and not self.busy)
+
+    def visible_projects(self):
+        """The list as shown: filtered by the filter box, in the chosen order. Rows carry their
+        folder, so order never decides which project a click opens."""
+        needle = self.proj_filter.text().strip().casefold() if hasattr(self, "proj_filter") else ""
+        items = [e for e in self.projects
+                 if not needle or needle in e["name"].casefold() or needle in e["root"].casefold()]
+        if self.project_sort == "name":
+            items.sort(key=lambda e: (natural_key(e["name"]), e["root"].casefold()))
+        return items
+
+    def set_project_sort(self, mode):
+        self.project_sort = "name" if mode == "name" else "added"
+        self.sort_added.setChecked(self.project_sort == "added")
+        self.sort_name.setChecked(self.project_sort == "name")
+        self.settings.setValue("project_sort", self.project_sort)
+        self._render_projects()
+        rows = {i.row() for i in self.proj_table.selectedItems()}
+        if rows:                                   # keep the open project in view
+            self.proj_table.scrollToItem(self.proj_table.item(min(rows), 0))
 
     def _selected_project_root(self):
         rows = {i.row() for i in self.proj_table.selectedItems()}
@@ -1254,7 +1338,95 @@ class Main(QMainWindow):
         b = menu.addAction("Open on GitHub")
         b.setEnabled(url is not None)
         b.triggered.connect(lambda: QDesktopServices.openUrl(QUrl(url)))
+        menu.addSeparator()
+        c = menu.addAction("Change location…")
+        c.setToolTip("You moved the folder? Point ghsync at its new place (nothing is moved)")
+        c.triggered.connect(lambda: self.relocate_project_root(root))
         return menu
+
+    def relocate_project_root(self, root, new_path=None):
+        """Point a listed project at the folder's new place, after the user moved it.
+        ghsync moves nothing: only its list entry changes. Returns True if it changed."""
+        entry = self._registered(root)
+        if not entry:
+            return False
+        if self.busy or self._queued_action:
+            self.set_status("Wait for the current operation to finish", AMBER)
+            return False
+        if new_path is None:
+            start = entry["root"]
+            while start and not os.path.isdir(start) and os.path.dirname(start) != start:
+                start = os.path.dirname(start)           # nearest folder that still exists
+            self._confirming = True
+            try:
+                new_path = QFileDialog.getExistingDirectory(
+                    self, f"Where is '{entry['name']}' now?", start or os.getcwd())
+            finally:
+                self._confirming = False
+            if not new_path:
+                return False
+        try:
+            info = gp.relocation_check(entry["id"], new_path)
+        except gp.RegistryError as e:
+            self.log_write(f"\n[projects] Can't use {new_path} for '{entry['name']}': {e}\n", "err")
+            self._message(QMessageBox.Icon.Warning, "Change location", f"Can't use that folder:\n\n{e}")
+            return False
+        dest = (f"syncs to {info['dest'][0]}/{info['dest'][1]} · {info['dest'][2]}" if info["dest"]
+                else "is NOT LINKED to GitHub")
+        note = ("\n\nThe old folder still exists. It will no longer be listed, and syncing it will be "
+                "refused because the new location owns its repo. Delete it yourself once you're sure."
+                if info["old_exists"] else "")
+        if info["verified"]:
+            check = "\n\nVerified: it syncs to the same repo and branch as before."
+        elif not info["known"]:
+            check = ("\n\nCAN'T VERIFY: ghsync has no record of which repo this project synced to "
+                     "(it was listed before 0.7.1 and its folder is gone), so it can't confirm this is "
+                     "the same project. Only continue if you're sure.")
+        else:
+            check = ("\n\nCAN'T VERIFY: the project isn't linked to GitHub, so there is no repo to "
+                     "compare. Only continue if you're sure this is the same folder.")
+        if self._ask(f"Change location of '{entry['name']}'?\n\nFrom:  {entry['root']}\nTo:      "
+                     f"{info['root']}\n\nThe new folder {dest}. Nothing is moved or synced: only "
+                     f"ghsync's list entry changes.{check}{note}",
+                     default_no=not info["verified"]) != QMessageBox.StandardButton.Yes:
+            return False
+        try:
+            new = gp.relocate_project(entry["id"], new_path, info["dest"])
+        except gp.RegistryError as e:
+            self.log_write(f"\n[projects] {e}\n", "err")
+            self._message(QMessageBox.Icon.Warning, "Change location", str(e))
+            return False
+        self.log_write(f"\n[projects] '{entry['name']}' now points at {new['root']} "
+                       f"(was {entry['root']}). Nothing was moved.\n", "mark")
+        was_current = same_root(entry["root"], self.root) if self.root else False
+        self.statuses.pop(entry["id"], None)
+        self.reload_projects()
+        if was_current:
+            self.load_folder(new["root"])
+        else:
+            self.check_all()
+        return True
+
+    def _ask(self, text, default_no=False):
+        self._confirming = True
+        try:
+            buttons = QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            default = QMessageBox.StandardButton.No if default_no else QMessageBox.StandardButton.Yes
+            return QMessageBox.question(self, "Change location", text, buttons, default)
+        finally:
+            self._confirming = False
+
+    def _message(self, icon, title, text):
+        box = QMessageBox(self)
+        box.setIcon(icon)
+        box.setWindowTitle(title)
+        box.setText(text)
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        self._confirming = True
+        try:
+            box.exec()
+        finally:
+            self._confirming = False
 
     def open_project_folder(self, root):
         if not os.path.isdir(root):
@@ -1355,6 +1527,14 @@ class Main(QMainWindow):
             self.set_status("Wait for the current operation to finish before switching", AMBER)
             self._render_projects()
             return
+        if not os.path.isdir(root):
+            entry = self._registered(root)
+            name = entry["name"] if entry else os.path.basename(root)
+            if self._ask(f"'{name}' isn't at {root} any more.\n\nIf you moved the folder, locate it "
+                         "now so ghsync can follow it. (Nothing is moved.)") == QMessageBox.StandardButton.Yes:
+                self.relocate_project_root(root)
+            self._render_projects()
+            return
         self.load_folder(gp.canonical(root)[0])
 
     def check_all(self):
@@ -1376,7 +1556,11 @@ class Main(QMainWindow):
 
     def _status_result(self, pid, st):
         entry = next((e for e in self.projects if e["id"] == pid), None)
-        if entry and self._is_current(entry["root"]):
+        if entry is None:
+            return                       # removed while it was being checked
+        if st.get("root") and not same_root(st["root"], entry["root"]):
+            return                       # GHS-022: computed for a location it no longer has
+        if self._is_current(entry["root"]):
             return                       # the open project's live view is authoritative
         self.statuses[pid] = st
         self._render_projects()
@@ -2073,8 +2257,28 @@ class Main(QMainWindow):
             self.refresh()
         super().changeEvent(e)
 
+    def saved_sidebar_width(self):
+        try:
+            width = int(self.settings.value("sidebar_width", SIDEBAR_DEFAULT))
+        except (TypeError, ValueError):
+            width = SIDEBAR_DEFAULT
+        return max(SIDEBAR_MIN, min(SIDEBAR_MAX, width))
+
+    def _apply_sidebar_width(self):
+        # Splitter sizes set before layout are scaled to fit, so the saved width is applied
+        # against the splitter's real width once it has one (first show).
+        width = self.saved_sidebar_width()
+        total = self.side_split.width()
+        if total > width:
+            self.side_split.setSizes([width, total - width - self.side_split.handleWidth()])
+        else:
+            self.side_split.setSizes([width, 1200])
+
     def showEvent(self, e):
         super().showEvent(e)
+        if not self._sidebar_applied:
+            self._sidebar_applied = True
+            QTimer.singleShot(0, self._apply_sidebar_width)
         if sys.platform == "win32":          # dark title bar on Windows 10/11
             try:
                 import ctypes

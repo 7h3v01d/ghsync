@@ -532,3 +532,123 @@ Engine diff since 0.6.0: `PreviewIncomplete`, `_all_local_paths()` failing close
 - a token planted in an ordinary source file is still caught.
 
 **Unchanged:** the engine and GUI code differ from 0.6.1 only in the version strings. Native GUI checks on Windows (`manual_gui_check.py`) all passed on 0.6.1: GHS-019 with a real NTFS-denied folder, and GHS-020 closing the editor in 12 ms. Full suite here 249 tests, OK (skipped=7). Expected on Windows **`Ran 249 tests ... OK (skipped=9)`**.
+
+---
+
+# 0.7.0: follow a moved project folder (feature, for review)
+
+Requested after real use: when a project folder is moved, there was no clean way to update ghsync's list entry (only REMOVE plus ADD). **Constraint from the user: ghsync must not move the project.** The new code changes only the registry entry. The sync engine is unchanged apart from the version string.
+
+## Registry (`ghsync_projects.py`)
+`relocation_check(id, new_root)` is read-only and returns `{entry, root, name, dest, old_exists}` for the user to confirm. `relocate_project(id, new_root, expect_dest)` runs the same checks again under the registry lock and refuses unless the destination still equals the confirmed one. It then updates `root` and `name` (the id is kept) with the existing atomic `_save`.
+
+What a relocation must satisfy:
+- the project must still be listed; the new folder must exist and must not be the current location;
+- `_check_root` with the entry skipped: no duplicate, nothing nested inside or containing another listed project;
+- **identity when it can be checked:** if the old folder still exists (a copy), the new folder must sync to the same repo and branch, with "not linked" counting as a value of its own; otherwise it's refused and the user is pointed to ADD and REMOVE;
+- **when the old folder is gone,** the registry holds no record of its destination, so identity rests on the confirmation, which shows the new folder's destination (or NOT LINKED) and is bound by `expect_dest`;
+- the new destination must not be owned by another listed project (GHS-014 rule).
+
+A damaged registry fails closed, as everywhere else.
+
+**Effect on the engine guards:** once relocated, the new folder passes `destination_guard` / `nesting_guard`. An old copy left behind is refused by `destination_guard` (`DestinationClash`), because the moved entry owns its repo and branch. Nothing in `.ghsync/` stores an absolute path, so sync state, the journal and backups move with the folder and the next plan is empty.
+
+## Window
+- Right-click menu gains **Change location…**, after a separator.
+- A row whose folder no longer exists shows **FOLDER MISSING** (red), with a tooltip explaining what to do. Clicking it asks whether to locate the folder and never opens the missing path.
+- **The flow:** refused while a job runs; folder picker opens at the nearest existing parent; `relocation_check`; refusals shown in a dialog and logged; a confirmation listing from / to / destination and, if relevant, the old-copy note; then `relocate_project`.
+- If the relocated project was open, it reopens at the new path; otherwise the status sweep runs.
+- `_confirming` is set around the picker and dialogs, so they don't trigger focus refreshes.
+
+## Tests (`tests/test_relocate.py`, 16)
+- **Registry (9):**
+  - follow a moved folder (id kept, name follows, folder contents untouched);
+  - a copy with the same repo is allowed, the old copy is left untouched and refused by `destination_guard`, and the new place passes;
+  - old folder still present with a different repo or unlinked: refused;
+  - repo owned by another listed project: refused;
+  - nesting and duplicates refused;
+  - same place, a missing folder and an unknown id refused;
+  - a config changed between check and confirm: refused, registry unchanged;
+  - an unlinked project can follow an unlinked folder;
+  - a damaged registry fails closed and is left untouched.
+- **Window (7):**
+  - FOLDER MISSING label;
+  - relocating the open project reopens it at the new place with an empty plan (state travelled with the folder);
+  - clicking a missing project offers to locate it without switching;
+  - the wrong folder is refused with a message;
+  - declining or cancelling the picker changes nothing;
+  - refused while a job runs (the picker isn't even shown).
+- `test_right_click_is_wired_to_the_menu` was updated for the new menu item.
+
+On 0.6.2, all 16 fail or error. Full suite here **265 tests, OK (skipped=7)**, twice. Expected on Windows **`Ran 265 tests ... OK (skipped=9)`**. Smoke test unchanged, 20/20 against the fake.
+
+---
+
+# 0.7.1: relocation identity and status binding (GHS-021, GHS-022)
+
+## GHS-021 (MEDIUM): an unrelated folder could be accepted when the old one was gone
+**Reproduced** on 0.7.0 with the review's case: `original` linked to `me/important-project`, deleted; `unrelated` (`me/other-project`) was accepted.
+
+**Fix (the review's recommendation): the registry remembers each project's last verified destination.**
+- Entries gain an optional `dest` field. Absent means never recorded; `null` means verified not linked; otherwise `[owner, repo, branch]`, case-folded like the rest of the registry. Schema version stays 1: 0.7.0 lists load unchanged, and a malformed `dest` fails closed like any other bad field.
+- **Recorded:**
+  - on ADD;
+  - on relocation (the new destination);
+  - by `record_destinations()` whenever the window reloads the list. That covers every listed folder that exists, so a re-link is followed. It writes only when something changed, and a missing folder keeps its last record.
+- **Relocating a missing folder:**
+  - with a record, the picked folder must match it exactly (including "not linked"); anything else is refused, pointing to ADD/REMOVE;
+  - with no record (listed before 0.7.1, folder gone before it was ever refreshed), relocation is allowed but flagged.
+- **Copied (old folder present):** unchanged from 0.7.0. The new folder must match the old folder's live destination.
+- `relocation_check` returns `verified` (matched a known repo and branch) and `known` (there was anything to compare).
+- **Window wording:** "Verified: it syncs to the same repo and branch as before" with Yes as the default; otherwise "CAN'T VERIFY …", with the reason (no record, or not linked) and **No** as the default.
+- The `expect_dest` binding from 0.7.0 is unchanged.
+
+## GHS-022 (LOW): a background status could outlive a relocation
+- `StatusWorker` stamps each result with the folder it scanned (`st["root"]`).
+- `_status_result` discards a result whose folder isn't the entry's current location (`same_root`), and also results for a project removed meanwhile.
+
+## Tests
+- **New `tests/test_relocate_identity.py` (13):**
+  - **GHS-021:** the review's reproduction (refused, both repos named, registry unchanged); a matching move is verified and the new destination recorded; the record follows a re-link while the folder exists, with no write when nothing changed; a missing folder keeps its record; no record is allowed but flagged (`verified` and `known` both False); a project recorded as not linked accepts an unlinked folder (unverified) and refuses a linked one; a 0.7.0 list still loads; malformed records fail closed (4 shapes).
+  - **Window:** a verified move says so and defaults to Yes; an unverifiable move says CAN'T VERIFY and defaults to No; reloading the list records destinations.
+  - **GHS-022:** a status for the old location is discarded while one for the new location is accepted; a status for a removed project is ignored.
+- **Two 0.7.0 tests adjusted:** `test_repo_owned_by_another_listed_project_is_refused` and `test_change_after_confirmation_is_refused` changed a moved folder's repo, which the new identity check now refuses first. They now start from a pre-0.7.1 list with no record, so they still exercise the clash rule and the confirm binding they were written for.
+
+On 0.7.0, 12 of the 13 new tests fail or error; the one that passes is the backward-compatibility guard. Full suite here **278 tests, OK (skipped=7)**, twice. Expected on Windows **`Ran 278 tests ... OK (skipped=9)`**. Smoke test unchanged, 20/20 against the fake.
+
+---
+
+# 0.8.0: project list sort, filter and resizable sidebar (feature, for review)
+
+Requested from real use with 274 listed projects: the list is in the order projects were added, which suits recent work but makes older projects hard to find, and long names were cut off at the fixed 300 px sidebar. **GUI only.** The engine and registry are unchanged apart from the version string.
+
+## What changed (`ghsync_gui.py`)
+- **Sort:** the **ADDED / A–Z** toggle (checkable buttons; the active one gets an amber outline).
+  - `visible_projects()` returns the list as shown: filtered, then, for A–Z, sorted by `natural_key` (case-folded, digit runs compared as numbers, folder as tie-break).
+  - Stored in QSettings `project_sort`; the registry order is never changed.
+- **Filter:** a `QLineEdit` (clear button, **Ctrl+F**) matching name or folder, case-insensitively. The count label reads `N` or `shown OF N`.
+- **Row identity:** rows were already bound to their folder (`UserRole`), and clicks, the right-click menu and REMOVE all read the folder from the row. So display order can never open, relocate or remove the wrong project.
+  - REMOVE stays disabled when the open project is filtered out of view.
+- **Sidebar:** the fixed-width `QHBoxLayout` became a `QSplitter` (sidebar 220–760 px, handle 8 px with a hover colour, not collapsible).
+  - The width is saved on drag (QSettings `sidebar_width`) and clamped on load; a junk value falls back to 300.
+  - It's applied on first show against the splitter's real width, because sizes set before layout are scaled. The main panel's minimum width still wins in a window too narrow for both.
+- **Tooltips:** the full name on the first line, the folder on the second.
+
+## Tests (`tests/test_project_list.py`, 14)
+- **Sort:**
+  - the default is the order added;
+  - A–Z is case-insensitive and natural (`mike2` before `mike10`), and toggling back restores the order;
+  - the saved registry order is unchanged;
+  - a sorted row opens the project it shows, and its right-click target is that project;
+  - the choice survives a restart, and a status refresh keeps the order.
+- **Filter:**
+  - name or folder matches, the count, no matches, clearing;
+  - a filtered row opens the project it shows;
+  - REMOVE is disabled when the open project is hidden.
+- **Tooltip:** full name, then folder.
+- **Sidebar:**
+  - resized width saved and restored exactly at 1400 and 1920 px windows;
+  - an out-of-range or junk saved width is clamped;
+  - `natural_key` unit test.
+
+On 0.7.1, all 14 fail or error. Full suite here **292 tests, OK (skipped=7)**, twice. Expected on Windows **`Ran 292 tests ... OK (skipped=9)`**. Smoke test unchanged, 20/20 against the fake.

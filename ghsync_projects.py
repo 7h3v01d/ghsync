@@ -101,6 +101,11 @@ def load_registry():
             raise bad("an entry is malformed")
         if p["id"] in ids:
             raise bad(f"duplicate project id {p['id']!r}")
+        # "dest" (0.7.1, optional): the repo and branch last seen at this folder. Absent =
+        # never recorded; null = verified not linked; else [owner, repo, branch] (case-folded).
+        if "dest" in p and not (p["dest"] is None or (isinstance(p["dest"], list) and len(p["dest"]) == 3
+                                                       and all(isinstance(x, str) and x for x in p["dest"]))):
+            raise bad(f"project {p['id']!r} has a malformed recorded destination")
         if not os.path.isabs(p["root"]):
             raise bad(f"project folder {p['root']!r} is not an absolute path")
         key = canonical(p["root"])[1]
@@ -109,7 +114,10 @@ def load_registry():
                 raise bad(f"{p['root']!r} is the same as, inside, or contains another listed project")
         ids.add(p["id"])
         keys.append(key)
-        entries.append({"id": p["id"], "root": p["root"], "name": p.get("name") or os.path.basename(p["root"])})
+        e = {"id": p["id"], "root": p["root"], "name": p.get("name") or os.path.basename(p["root"])}
+        if "dest" in p:
+            e["dest"] = p["dest"]
+        entries.append(e)
     return entries
 
 
@@ -179,8 +187,10 @@ def add_project(root, name=None):
         entries = load_registry()
         _check_root(entries, real, key)
         _check_dest(entries, key, destination(real))
+        dest = destination(real)
         entry = {"id": secrets.token_hex(8), "root": real,
-                 "name": (name or os.path.basename(real.rstrip("\\/")) or real)}
+                 "name": (name or os.path.basename(real.rstrip("\\/")) or real),
+                 "dest": list(dest) if dest else None}
         entries.append(entry)
         _save(entries)
     return entry
@@ -191,6 +201,101 @@ def remove_project(project_id):
     with _registry_lock():
         entries = load_registry()
         _save([e for e in entries if e["id"] != project_id])
+
+
+# ------------------------------------------------------------------ relocation (0.7)
+def _relocation(entries, project_id, real, key):
+    entry = next((e for e in entries if e["id"] == project_id), None)
+    if entry is None:
+        raise RegistryError("that project is no longer in the list")
+    if canonical(entry["root"])[1] == key:
+        raise RegistryError(f"that is already where '{entry['name']}' is")
+    _check_root(entries, real, key, skip_id=project_id)
+    new_dest = destination(real)
+    old_exists = os.path.isdir(entry["root"])
+    verified = False
+    if not old_exists and "dest" in entry:
+        # GHS-021: the folder is gone, but the repo and branch it last synced to are on record.
+        # The picked folder must match them; anything else is a different project.
+        known = tuple(entry["dest"]) if entry["dest"] else None
+        if new_dest != known:
+            old = _dest_label(known) if known else "nothing (not linked)"
+            new = _dest_label(new_dest) if new_dest else "nothing (not linked)"
+            raise RegistryError(f"that doesn't look like the same project. '{entry['name']}' last synced "
+                                f"to {old}; the folder you picked syncs to {new}. To list a different "
+                                "folder, use ADD (and REMOVE for the old one).")
+        verified = known is not None
+    if old_exists:
+        # The old folder is still there (copied rather than moved?). Then we can check the
+        # picked folder really is the same project: it must sync to the same repo and branch.
+        old_dest = destination(entry["root"])
+        if new_dest != old_dest:
+            old = _dest_label(old_dest) if old_dest else "nothing (not linked)"
+            new = _dest_label(new_dest) if new_dest else "nothing (not linked)"
+            raise RegistryError(f"that doesn't look like the same project. '{entry['name']}' at "
+                                f"{entry['root']} syncs to {old}; the folder you picked syncs to {new}. "
+                                "To list a different folder, use ADD (and REMOVE for the old one).")
+        verified = old_dest is not None
+    if new_dest:
+        for e in entries:
+            if e["id"] != project_id and destination(e["root"]) == new_dest:
+                raise RegistryError(f"'{e['name']}' ({e['root']}) already syncs to {_dest_label(new_dest)}. "
+                                    "Two folders mirroring one branch would keep undoing each other's work.")
+    # verified: the picked folder's repo and branch matched a known one. False when there is
+    # nothing to compare (not linked, or no record from before 0.7.1): the window says so.
+    return {"entry": dict(entry), "root": real, "name": os.path.basename(real.rstrip("\\/")) or real,
+            "dest": new_dest, "old_exists": old_exists, "verified": verified,
+            "known": "dest" in entry or old_exists}
+
+
+def relocation_check(project_id, new_root):
+    """What pointing a listed project at new_root would mean, for the user to confirm.
+    Raises RegistryError if it isn't allowed. Reads only; moves and writes nothing."""
+    real, key = canonical(new_root)
+    return _relocation(load_registry(), project_id, real, key)
+
+
+def relocate_project(project_id, new_root, expect_dest):
+    """Point a listed project at the folder it now lives in, after the user moved it.
+
+    ghsync never moves, copies or deletes anything here: only the list entry changes (its
+    location and name; its id stays). expect_dest is the destination relocation_check
+    returned and the user confirmed; if the folder no longer matches it, nothing changes.
+    """
+    real, key = canonical(new_root)
+    with _registry_lock():
+        entries = load_registry()
+        info = _relocation(entries, project_id, real, key)
+        if info["dest"] != (tuple(expect_dest) if expect_dest else None):
+            raise RegistryError("the folder you picked changed after you confirmed (it now syncs "
+                                "somewhere else). Nothing was changed; try again.")
+        for e in entries:
+            if e["id"] == project_id:
+                e["root"], e["name"] = info["root"], info["name"]
+                e["dest"] = list(info["dest"]) if info["dest"] else None
+                entry = dict(e)
+        _save(entries)
+    return entry
+
+
+def record_destinations():
+    """Remember, for every listed folder that exists, the repo and branch it syncs to now, so
+    a later Change location can check identity even after the folder has gone (GHS-021).
+    Writes only when something changed. Missing folders keep their last record."""
+    with _registry_lock():
+        entries = load_registry()
+        changed = False
+        for e in entries:
+            if not os.path.isdir(e["root"]):
+                continue
+            dest = destination(e["root"])
+            value = list(dest) if dest else None
+            if e.get("dest", "unset") != value:
+                e["dest"] = value
+                changed = True
+        if changed:
+            _save(entries)
+    return changed
 
 
 def find(entries, root):

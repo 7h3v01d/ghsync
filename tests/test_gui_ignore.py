@@ -214,7 +214,7 @@ class TestGuiProjectMenu(tg.TestGuiPlanBinding):
         with unittest.mock.patch.object(self.gui.QMenu, "exec", lambda m, *a: shown.append(
                 [x.text() for x in m.actions()])):
             t.customContextMenuRequested.emit(t.visualItemRect(t.item(0, 0)).center())
-        self.assertEqual(shown, [["Open project folder", "Open on GitHub"]])
+        self.assertEqual(shown, [["Open project folder", "Open on GitHub", "", "Change location…"]])
 
 
 if __name__ == "__main__":
