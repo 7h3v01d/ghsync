@@ -134,12 +134,21 @@ class TestProjectList(tgp.GuiBase):
         self.assertGreater(saved, 300)
         w._quitting = True
         w.close()
-        for width in (1400, 1920):                   # comes back exactly when the window has room
+        for width in (1100, 1400, 1920, 2400):
             w2 = self.open()
             self.shown_at(w2, width)
-            self.assertEqual(w2.side_split.sizes()[0], saved, width)
+            sp = w2.side_split
+            # Room the sidebar can have while the main panel keeps its minimum width. That
+            # minimum depends on the platform's fonts (wider on Windows), so it's measured,
+            # not assumed: the saved width comes back exactly when it fits, else the most that fits.
+            main = sp.widget(1)
+            room = sp.width() - sp.handleWidth() - max(main.minimumSizeHint().width(), main.minimumWidth())
+            self.assertEqual(sp.sizes()[0], max(self.gui.SIDEBAR_MIN, min(saved, room)), width)
             w2._quitting = True
             w2.close()
+        w3 = self.open()
+        self.shown_at(w3, 2400)                      # plenty of room on any platform
+        self.assertEqual(w3.side_split.sizes()[0], saved)
 
     def test_saved_width_is_kept_within_limits(self):
         QSettings("ghsync", "gui").setValue("sidebar_width", 99999)
